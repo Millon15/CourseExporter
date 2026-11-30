@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import shutil
 import subprocess
 from contextlib import ExitStack, contextmanager
@@ -23,6 +24,8 @@ VANCOUVER = ZoneInfo("America/Vancouver")
 MAINTENANCE_JOBS = frozenset({b"backup", b"restore-drill", b"weekly-update"})
 MAINTENANCE_PROGRAMS = frozenset({b"backup.sh", b"restore-drill", b"jarvis-weekly-update-with-retry",
                                  b"fleet-os-gate"})
+# Test suites run copies of these programs from scratch dirs and checkouts; only deployed ones count.
+UNDEPLOYED_COPY = re.compile(rb"^(?:/tmp/|/var/tmp/|/home/[^/]+/(?:tmp|repos)/)")
 MAX_PUBLISH_ATTEMPTS = 3
 
 
@@ -42,6 +45,8 @@ def maintenance_running(proc: Path = Path("/proc")) -> bool:
             continue
         # A shebang interpreter can precede the actual command.
         for index, word in enumerate(argv[:2]):
+            if UNDEPLOYED_COPY.match(word):
+                continue
             name = word.rsplit(b"/", 1)[-1]
             if name in MAINTENANCE_PROGRAMS:
                 return True

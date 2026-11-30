@@ -42,6 +42,22 @@ class MaintenanceTest(unittest.TestCase):
             with prepare.admission(home, home, home / "cache", now, active=lambda: True) as reason:
                 self.assertIn("still running", reason)
 
+    def test_only_deployed_maintenance_programs_block_preparation(self):
+        cases = ((b"/usr/bin/bash\x00/home/openclaw/.openclaw/workspace/scripts/fleet-os-gate\x00apt\x00", True),
+                 (b"/bin/bash\x00/home/dad/backups/backup.sh\x00", True),
+                 (b"/home/openclaw/.openclaw/workspace/scripts/cron-run\x00backup\x00--\x00x\x00", True),
+                 (b"fleet-os-gate\x00apt\x00", True),
+                 (b"/usr/bin/bash\x00/tmp/oc1110-wt3.UqeYZ8/scripts/workspace/fleet-os-gate\x00apt\x00", False),
+                 (b"/usr/bin/bash\x00/var/tmp/x/backup.sh\x00", False),
+                 (b"/home/openclaw/tmp/p2-4-scratch/scripts/workspace/cron-run\x00backup\x00", False),
+                 (b"/usr/bin/bash\x00/home/openclaw/repos/openclaw-automations/scripts/backup/restore-drill\x00", False))
+        for cmdline, running in cases:
+            with self.subTest(cmdline=cmdline), tempfile.TemporaryDirectory() as directory:
+                proc = Path(directory) / "42"
+                proc.mkdir()
+                (proc / "cmdline").write_bytes(cmdline)
+                self.assertEqual(prepare.maintenance_running(proc.parent), running)
+
     def test_space_floor_counts_live_exporter_reservations_without_writing_them(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
