@@ -7,9 +7,10 @@ import fcntl
 import importlib
 import json
 import sys
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from . import archive, config
 from .browser import OpenClawBrowser
@@ -18,6 +19,7 @@ from .runner import Exporter, ExportOptions
 from .state import CourseState, VerifiedFile
 
 PROVIDERS = {
+    "craftemy": ("course_exporter.providers.craftemy", "CraftemyProvider"),
     "kwiga": ("course_exporter.providers.kwiga", "KwigaProvider"),
     "getcourse": ("course_exporter.providers.getcourse", "GetCourseProvider"),
 }
@@ -116,12 +118,27 @@ def _status(args: argparse.Namespace) -> int:
     state = CourseState(args.out / STATE_FILE)
     try:
         print(json.dumps(state.counts()))
+        print(json.dumps({"by_entry_kind": _counts_by_entry_kind(state)}, ensure_ascii=False))
         for record in state.assets():
             if record.status in ("failed", "unsupported"):
-                print(f"{record.status}\t{record.lesson_id}\t{record.asset_id}\t{record.detail}")
+                print(f"{record.status}\t{record.lesson_id}\t{record.asset_id}\t{record.title}\t{record.detail}")
     finally:
         state.close()
     return 0
+
+
+def _counts_by_entry_kind(state: CourseState) -> dict[str, dict[str, Any]]:
+    """Per entry kind: entries by status, and their assets by status, so a course entry never hides among lessons."""
+    kinds = {ref.lesson_id: ref.entry_kind for ref, _ in state.lessons()}
+    counts: dict[str, dict[str, Any]] = {}
+    for ref, status in state.lessons():
+        kind = counts.setdefault(ref.entry_kind, {"discovered": 0, "entries": Counter(), "assets": Counter()})
+        kind["discovered"] += 1
+        kind["entries"][status] += 1
+    for record in state.assets():
+        counts[kinds[record.lesson_id]]["assets"][record.status] += 1
+    return {name: {**kind, "entries": dict(kind["entries"]), "assets": dict(kind["assets"])}
+            for name, kind in counts.items()}
 
 
 def _record(args: argparse.Namespace) -> int:

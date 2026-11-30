@@ -1,9 +1,10 @@
+import base64
 import json
 import subprocess
 import unittest
 
-from course_exporter.browser import OpenClawBrowser
-from course_exporter.model import BrowserError, PageNotReady
+from course_exporter.browser import FETCH_CEILING_BYTES, OpenClawBrowser
+from course_exporter.model import BrowserError, PageNotReady, UnsupportedMedia
 
 
 def reply(result: dict, ok: bool = True) -> subprocess.CompletedProcess:
@@ -108,6 +109,88 @@ class FreshTabTest(unittest.TestCase):
                            payload({"ok": True}, [{"mimeType": "text/html", "base64": "PGh0bWw+"}]), reply({"ok": True}))
         with self.assertRaisesRegex(BrowserError, "no PDF"):
             self.browser(run).pdf("https://w.notion.site/p")
+
+
+class FetchTest(unittest.TestCase):
+    URL = "https://school.test/materials/36/content"
+    HEADERS = {"X-Viewer": "1"}
+    BODY = b"%PDF-1.7 body %%EOF"
+
+    def fetch(self, page_reply, url=URL, headers=None):
+        run = FakeOpenClaw(reply({"ok": True, "suggestedTargetId": "t1"}), reply({"ok": True, "result": page_reply}))
+        browser = OpenClawBrowser(node="mac", profile="chrome", openclaw="openclaw", run=run)
+        return browser.fetch(url, self.HEADERS if headers is None else headers), run
+
+    def body_reply(self, body=BODY, length="auto", encoding=None):
+        return {"b64": base64.b64encode(body).decode(), "contentLength": str(len(body)) if length == "auto" else length,
+                "contentEncoding": encoding}
+
+    def test_returns_the_decoded_body_fetched_in_the_origin_tab(self):
+        body, run = self.fetch(self.body_reply())
+        self.assertEqual(body, self.BODY)
+        self.assertEqual(run.params[0]["body"], {"url": self.URL})
+        script = run.params[1]["body"]["fn"]
+        for part in ('"https://school.test/materials/36/content"', '{"X-Viewer": "1"}', "redirect: 'manual'",
+                     "url.origin !== location.origin", str(FETCH_CEILING_BYTES)):
+            self.assertIn(part, script)
+
+    def test_refuses_an_unsafe_request_before_building_any_argv(self):
+        cases = {
+            "plain http": ("http://school.test/m/1", {}),
+            "query string": ("https://school.test/m/1?token=SECRET", {}),
+            "empty query": ("https://school.test/m/1?", {}),
+            "fragment": ("https://school.test/m/1#p2", {}),
+            "userinfo": ("https://owner:pw@school.test/m/1", {}),
+            "empty userinfo": ("https://@school.test/m/1", {}),
+            "cookie": (self.URL, {"cookie": "session=SECRET"}),
+            "authorization": (self.URL, {"Authorization": "Bearer SECRET"}),
+            "set-cookie": (self.URL, {"Set-Cookie": "a=b"}),
+            "proxy auth": (self.URL, {"Proxy-Authorization": "Basic x"}),
+            "long value": (self.URL, {"X-Viewer": "1" * 65}),
+            "newline": (self.URL, {"X-Viewer": "1\r\nCookie: x"}),
+            "odd name": (self.URL, {"X Viewer": "1"}),
+            "five headers": (self.URL, {f"X-H{n}": "1" for n in range(5)}),
+        }
+        for name, (url, headers) in cases.items():
+            with self.subTest(name):
+                run = FakeOpenClaw()
+                browser = OpenClawBrowser(node="mac", profile="chrome", openclaw="openclaw", run=run)
+                with self.assertRaises(ValueError) as caught:
+                    browser.fetch(url, headers)
+                self.assertEqual(run.params, [], "no openclaw call was made")
+                self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_a_response_the_page_refused_is_unsupported(self):
+        for refused in ("redirect", "the tab left the origin", f"body over {FETCH_CEILING_BYTES} bytes"):
+            with self.subTest(refused), self.assertRaisesRegex(UnsupportedMedia, refused):
+                self.fetch({"refused": refused})
+        for status in (403, 404, 410):
+            with self.subTest(status), self.assertRaisesRegex(UnsupportedMedia, f"HTTP {status}"):
+                self.fetch({"status": status})
+
+    def test_a_network_failure_or_a_busy_server_is_a_browser_error_the_rerun_retries(self):
+        with self.assertRaisesRegex(BrowserError, "network error"):
+            self.fetch({"failed": "network error"})
+        for status in (429, 500, 503):
+            with self.subTest(status), self.assertRaisesRegex(BrowserError, f"HTTP {status}"):
+                self.fetch({"status": status})
+        with self.assertRaises(BrowserError):
+            self.fetch({"b64": "not base64!"})
+
+    def test_an_identity_body_must_match_content_length(self):
+        with self.assertRaisesRegex(UnsupportedMedia, "received 19 bytes, Content-Length says 20"):
+            self.fetch(self.body_reply(length="20"))
+        with self.assertRaisesRegex(UnsupportedMedia, "Content-Length"):
+            self.fetch(self.body_reply(length="20", encoding="identity"))
+
+    def test_a_compressed_or_unsized_body_skips_the_length_check(self):
+        self.assertEqual(self.fetch(self.body_reply(length="7", encoding="gzip"))[0], self.BODY)
+        self.assertEqual(self.fetch(self.body_reply(length=None))[0], self.BODY)
+
+    def test_an_oversized_reply_is_refused_before_decoding(self):
+        too_long = "A" * ((FETCH_CEILING_BYTES + 2) // 3 * 4 + 4)
+        with self.assertRaisesRegex(UnsupportedMedia, "body over"):
+            self.fetch({"b64": too_long, "contentLength": None, "contentEncoding": None})
 
 
 if __name__ == "__main__":

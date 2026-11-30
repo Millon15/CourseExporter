@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Mapping, Protocol
 
 AssetKind = Literal["video", "image", "file"]
-MediaKind = Literal["hls", "mp4", "file", "pdf"]
-"""`pdf` is a page the owner's Chrome prints; its url is the page, never a signed file."""
+MediaKind = Literal["hls", "mp4", "file", "pdf", "browser"]
+"""`pdf` is a page the owner's Chrome prints; its url is the page, never a signed file. `browser` is a same-origin
+file the owner's Chrome fetches with the provider's fixed headers."""
+EntryKind = Literal["lesson", "materials", "calculator"]
+"""A course entry: a lesson, or a course-wide page (all materials, a calculator) with a fixed directory name."""
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,7 @@ class LessonRef:
     title: str
     url: str
     modules: tuple[str, ...] = ()
+    entry_kind: EntryKind = "lesson"
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,8 @@ class Asset:
     """Provider-opaque locator; never a signed URL."""
     expected_seconds: float | None = None
     """Video length the provider states; verification and the staging reservation use it."""
+    expected_bytes: int | None = None
+    """File size the provider learned up front; the staging reservation uses it instead of a flat allowance."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,11 @@ class Browser(Protocol):
     def pdf(self, url: str, ready_selector: str = "", timeout_s: float = 60) -> bytes:
         """Open `url` in a fresh tab, wait for `ready_selector` (raises PageNotReady) and steady text, expand collapsed
         toggles and return the page printed to PDF."""
+        ...
+
+    def fetch(self, url: str, headers: Mapping[str, str]) -> bytes:
+        """GET a same-origin `url` inside the owner's tab with `headers` and return the decoded body; raises ValueError
+        for a request it will not send, UnsupportedMedia for a response it will not take, BrowserError otherwise."""
         ...
 
 

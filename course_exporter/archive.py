@@ -152,7 +152,9 @@ def sanitize_html(html: str) -> str:
 
 
 def lesson_dir(out: Path, ref: LessonRef) -> Path:
-    """Return the directory shared by the lesson page and its downloads."""
+    """Return the directory shared by the lesson page and its downloads; a course-wide entry is named by its kind."""
+    if ref.entry_kind != "lesson":
+        return out / ref.entry_kind
     title = unicodedata.normalize("NFKC", ref.title).lower()
     slug = re.sub(r"[\W_]+", "-", title).strip("-")
     slug = slug.encode("utf-8")[:96].decode("utf-8", errors="ignore").rstrip("-")

@@ -18,6 +18,9 @@ UNKNOWN_VIDEO_BYTES = 1024 * MIB
 FILE_BYTES = 64 * MIB
 LESSON_OVERHEAD_BYTES = 64 * MIB
 MERGE_FACTOR = 2
+PDF_MAGIC = b"%PDF-"
+PDF_END = b"%%EOF"
+PDF_TAIL_BYTES = 1024
 FAILURE_STREAK = 3
 """Lessons in a row that end failed or partial before the run stops: the browser node is gone (the Mac sleeps), and
 going on would only mark the rest of the course failed."""
@@ -210,6 +213,8 @@ class Exporter:
                   abort: Callable[[], str | None]) -> Path:
         if source.kind == "pdf":
             return self._save_pdf(source, stem)
+        if source.kind == "browser":
+            return self._save_fetched_pdf(source, stem, abort)
         path = self._fetch(source, asset, stem, options.max_height, abort=abort)
         if not links.is_material(asset):
             return path
@@ -217,20 +222,21 @@ class Exporter:
         return links.name_by_content(path)
 
     def _save_pdf(self, source: Media, stem: Path) -> Path:
-        """Prints the page in the owner's Chrome; a finished file from an earlier run is reused, like media.download."""
-        target = stem.with_name(stem.name + ".pdf")
-        if target.is_file() and target.stat().st_size > 0:
-            return target
-        target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(target.name + ".part")
+        """Prints the page in the owner's Chrome."""
+        return _write_once(_pdf_path(stem), lambda: self._print_page(source))
+
+    def _print_page(self, source: Media) -> bytes:
         try:
-            printed = self._browser.pdf(source.url, links.ready_selector(source))
+            return self._browser.pdf(source.url, links.ready_selector(source))
         except PageNotReady as reason:
             raise UnsupportedMedia(f"the page never showed its content, likely a sign-in wall or a removed page: "
                                    f"{reason}") from None
-        partial.write_bytes(printed)
-        os.replace(partial, target)
-        return target
+
+    def _save_fetched_pdf(self, source: Media, stem: Path, abort: Callable[[], str | None]) -> Path:
+        """Fetches the original PDF in the owner's Chrome; only a complete PDF reaches the archive, and a staged file
+        from an earlier run is reused only when it is one."""
+        return _write_once(_pdf_path(stem), lambda: _complete_pdf(self._browser.fetch(source.url, source.headers)),
+                           reusable=_is_complete_pdf, abort=abort)
 
     def _refuse_html(self, path: Path) -> None:
         try:
@@ -278,18 +284,56 @@ class Exporter:
 
 
 def estimate_bytes(assets: Sequence[Asset], max_height: int) -> int:
-    """Staging a lesson needs: each video at the height cap's peak bitrate twice over (download plus merge), a flat
-    allowance per file, and an overhead; a video without a stated length gets a fixed allowance."""
+    """Staging a lesson needs: each video at the height cap's peak bitrate twice over (download plus merge), each file
+    at its known size or a flat allowance, and an overhead; a video without a stated length gets a fixed allowance."""
     bits_per_second = 2_500_000 if max_height <= 720 else 4_000_000
     total = LESSON_OVERHEAD_BYTES
     for asset in assets:
         if asset.kind != "video":
-            total += FILE_BYTES
+            total += FILE_BYTES if asset.expected_bytes is None else asset.expected_bytes
         elif asset.expected_seconds:
             total += int(asset.expected_seconds * bits_per_second / 8 * MERGE_FACTOR)
         else:
             total += UNKNOWN_VIDEO_BYTES
     return total
+
+
+def _pdf_path(stem: Path) -> Path:
+    return stem.with_name(stem.name + ".pdf")
+
+
+def _write_once(target: Path, produce: Callable[[], bytes], reusable: Callable[[Path], bool] = lambda _: True,
+                abort: Callable[[], str | None] = lambda: None) -> Path:
+    """Writes through `.part` and a rename, polling the staging budget before each write; a finished file from an
+    earlier run is reused, like media.download, when `reusable` accepts it."""
+    if target.is_file() and target.stat().st_size > 0 and reusable(target):
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".part")
+    body = produce()
+    _stop_if_aborted(abort)
+    partial.write_bytes(body)
+    _stop_if_aborted(abort)
+    os.replace(partial, target)
+    return target
+
+
+def _stop_if_aborted(abort: Callable[[], str | None]) -> None:
+    if reason := abort():
+        raise media.Aborted(reason)
+
+
+def _complete_pdf(body: bytes) -> bytes:
+    if not body.startswith(PDF_MAGIC) or PDF_END not in body[-PDF_TAIL_BYTES:]:
+        raise UnsupportedMedia(f"not a complete PDF ({len(body)} bytes)")
+    return body
+
+
+def _is_complete_pdf(path: Path) -> bool:
+    with path.open("rb") as file:
+        head = file.read(len(PDF_MAGIC))
+        file.seek(max(0, path.stat().st_size - PDF_TAIL_BYTES))
+        return head == PDF_MAGIC and PDF_END in file.read()
 
 
 def _discard_partials(stem: Path) -> None:

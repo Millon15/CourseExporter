@@ -108,6 +108,25 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn(f'href="{quote(page.relative_to(self.out).as_posix())}"', rendered)
         self.assertIn("This lesson is gated.", page.read_text(encoding="utf-8"))
 
+    def test_course_entries_get_fixed_directories_and_follow_the_lessons_in_the_index(self):
+        lesson = LessonRef("craftemy", "c", "9", (1, 2), "Інгредієнти", "")
+        materials = LessonRef("craftemy", "c", "materials", (10000,), "Матеріали курсу", "", entry_kind="materials")
+        calculator = LessonRef("craftemy", "c", "calculator", (10001,), "Калькулятор", "", entry_kind="calculator")
+        self.assertEqual(lesson_dir(self.out, materials), self.out / "materials")
+        self.assertEqual(lesson_dir(self.out, calculator), self.out / "calculator")
+        self.assertEqual(lesson_dir(self.out, LessonRef("craftemy", "c", "materials", (3,), "Other title", "",
+                                                        entry_kind="materials")), self.out / "materials")
+        table = "<table><tr><th>Компонент</th><th>г</th></tr><tr><td>Альбумін</td><td>23</td></tr></table>"
+        page = write_lesson(self.out, Lesson(calculator, "available", table), {})
+        self.assertEqual(page, self.out / "calculator" / "lesson.html")
+        self.assertIn("<td>Альбумін</td><td>23</td>", page.read_text(encoding="utf-8"))
+        write_lesson(self.out, Lesson(lesson, "available", ""), {})
+        rendered = write_index(self.out, [(calculator, "done"), (materials, "done"), (lesson, "done")]).read_text(
+            encoding="utf-8")
+        self.assertLess(rendered.index("Інгредієнти"), rendered.index("Матеріали курсу"))
+        self.assertLess(rendered.index("Матеріали курсу"), rendered.index("Калькулятор"))
+        self.assertIn('href="calculator/lesson.html"', rendered)
+
     def test_slug_cannot_escape_the_archive_and_fits_filename_limits(self):
         ref = LessonRef("getcourse", "1", "1", (1,), "../" + "я" * 500 + "/..", "")
         directory = lesson_dir(self.out, ref)

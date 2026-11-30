@@ -1,7 +1,7 @@
 # course-exporter
 
-Exports courses you bought on Kwiga and GetCourse into an offline archive: lesson text as HTML, videos as MP4, a
-course index. Lessons are read through your own logged-in Chrome, reached as an OpenClaw node (`browser.proxy`);
+Exports courses you bought on Kwiga, GetCourse and Craftemy into an offline archive: lesson text as HTML, videos as
+MP4, a course index. Lessons are read through your own logged-in Chrome, reached as an OpenClaw node (`browser.proxy`);
 media downloads run with yt-dlp and ffmpeg on a Linux host and finished lessons move to Google Drive with rclone.
 It skips DRM-protected or encrypted media and never submits quizzes, homework or comments. For personal offline
 study only.
@@ -20,6 +20,10 @@ python3 -m course_exporter export --provider kwiga --course <course URL> --name 
 python3 -m course_exporter export --provider kwiga --course <course URL> --name <folder> --out <staging_root>/<folder>
 python3 -m course_exporter status --out <staging_root>/<folder>
 ```
+
+`status` prints the lesson and asset counts, the same per entry kind (`lesson`, and Craftemy's course-wide
+`materials` and `calculator` entries, which live in fixed `materials/` and `calculator/` folders), then one line per
+failed or unsupported asset: status, lesson id, asset id, title, reason.
 
 Exit codes: 0 complete, 1 incomplete (rerun resumes), 2 usage, 3 another export holds the folder, 5 complete with
 gaps (gated lessons or unsupported assets). A run stops with exit 1 when staging has no room for an hour, when the disk

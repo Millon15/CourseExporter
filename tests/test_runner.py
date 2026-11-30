@@ -7,7 +7,7 @@ from course_exporter.model import Asset, Lesson, LessonRef, Media, PageNotReady,
 from contextlib import contextmanager
 
 from course_exporter.publish import AdmissionTimeout, BudgetError, PublishError
-from course_exporter.runner import Exporter, ExportOptions, estimate_bytes
+from course_exporter.runner import FILE_BYTES, LESSON_OVERHEAD_BYTES, Exporter, ExportOptions, estimate_bytes
 from course_exporter.state import CourseState, VerifiedFile
 
 
@@ -355,9 +355,76 @@ class ExporterTest(unittest.TestCase):
         self.assertEqual([p.name for p in (self.out / "L1").iterdir()], [f"{sheet_id}-x.xlsx.rejected"])
 
 
+class FetchedMaterialTest(unittest.TestCase):
+    PDF = b"%PDF-1.7 body\n%%EOF\n"
+    setUp, tearDown = ExporterTest.setUp, ExporterTest.tearDown
+    fetch, check, course, options = ExporterTest.fetch, ExporterTest.check, ExporterTest.course, ExporterTest.options
+
+    def run_material(self, body: bytes, space=None, on_fetch=None):
+        material = Asset("material-36", "file", "Меренга", "material-36", expected_bytes=len(body))
+        provider = self.course(Lesson(ref(1), "available", "", (material,)))
+        provider.resolve = lambda browser, lesson_ref, asset: Media(
+            "browser", "https://school.test/materials/36/content", {"X-Viewer": "1"})
+        browser = FakeBrowser(body=body, on_fetch=on_fetch)
+        summary = Exporter(provider, browser=browser, state=self.state, archive=self.archive, fetch=self.fetch,
+                           check=self.check, log=self.logs.append, space=space).run(self.options())
+        return summary, browser
+
+    def test_a_complete_pdf_is_saved_beside_the_lesson_and_verified(self):
+        summary, browser = self.run_material(self.PDF)
+        self.assertEqual(summary.assets, {"verified": 1})
+        self.assertEqual(browser.fetched, [("https://school.test/materials/36/content", {"X-Viewer": "1"})])
+        self.assertEqual([p.name for p in (self.out / "L1").iterdir()], ["material-36-Меренга.pdf"])
+        self.assertEqual((self.out / "L1" / "material-36-Меренга.pdf").read_bytes(), self.PDF)
+        self.assertEqual(self.fetched, [], "the yt-dlp path never sees a browser asset")
+
+    def test_a_body_that_is_not_a_whole_pdf_is_unsupported_and_leaves_no_file(self):
+        for body in (b"<!doctype html><title>viewer</title>", b"%PDF-1.7 cut short"):
+            with self.subTest(body=body[:9]):
+                self.state.close()
+                self.tmp.cleanup()
+                self.setUp()
+                summary, _ = self.run_material(body)
+                self.assertEqual(summary.assets, {"unsupported": 1})
+                self.assertIn("not a complete PDF", self.state.assets()[0].detail)
+                self.assertFalse((self.out / "L1").exists() and any((self.out / "L1").iterdir()))
+
+    def test_a_finished_pdf_from_an_earlier_run_is_reused(self):
+        (self.out / "L1").mkdir()
+        (self.out / "L1" / "material-36-Меренга.pdf").write_bytes(self.PDF)
+        summary, browser = self.run_material(b"never fetched")
+        self.assertEqual((summary.assets, browser.fetched), ({"verified": 1}, []))
+
+    def test_a_staged_file_that_is_not_a_whole_pdf_is_fetched_again(self):
+        (self.out / "L1").mkdir()
+        (self.out / "L1" / "material-36-Меренга.pdf").write_bytes(b"%PDF-1.7 cut short")
+        summary, browser = self.run_material(self.PDF)
+        self.assertEqual((summary.assets, len(browser.fetched)), ({"verified": 1}, 1))
+        self.assertEqual((self.out / "L1" / "material-36-Меренга.pdf").read_bytes(), self.PDF)
+
+    def test_a_staging_breach_during_the_fetch_stops_before_anything_is_written(self):
+        space = FakeSpace()
+        summary, _ = self.run_material(self.PDF, space=space, on_fetch=lambda: setattr(space, "floor", "floor 20"))
+        self.assertEqual(summary.stopped, "floor 20")
+        self.assertEqual(self.state.asset_status("L1", "material-36"), None)
+        self.assertFalse((self.out / "L1").exists() and any((self.out / "L1").iterdir()))
+
+    def test_known_file_sizes_replace_the_flat_allowance(self):
+        sized = Asset("m1", "file", "a.pdf", "m1", expected_bytes=1_113_649)
+        unsized = Asset("m2", "file", "b.pdf", "m2")
+        self.assertEqual(estimate_bytes([sized, unsized], 720), LESSON_OVERHEAD_BYTES + 1_113_649 + FILE_BYTES)
+
+
 class FakeBrowser:
-    def __init__(self, ready=True) -> None:
+    def __init__(self, ready=True, body=b"", on_fetch=None) -> None:
         self.ready, self.printed, self.selectors = ready, [], []
+        self.body, self.fetched, self.on_fetch = body, [], on_fetch
+
+    def fetch(self, url, headers):
+        self.fetched.append((url, dict(headers)))
+        if self.on_fetch:
+            self.on_fetch()
+        return self.body
 
     def pdf(self, url, ready_selector="", timeout_s=60):
         self.selectors.append(ready_selector)

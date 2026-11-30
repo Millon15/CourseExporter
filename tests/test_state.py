@@ -38,6 +38,24 @@ class StateTest(unittest.TestCase):
         self.assertEqual((state.was_published("L1"), state.was_published("L2")), (True, False))
         state.close()
 
+    def test_entry_kind_round_trips_and_an_older_row_reads_as_a_lesson(self):
+        state = CourseState(self.path)
+        materials = LessonRef("craftemy", "c", "materials", (10000,), "Матеріали", "https://x.test/c",
+                              entry_kind="materials")
+        state.record_discovery([REF, materials])
+        self.assertEqual([ref for ref, _ in state.lessons()], [REF, materials])
+        state.close()
+        old = sqlite3.connect(self.path)
+        with old:
+            old.execute("UPDATE lessons SET ref = ? WHERE lesson_id = 'L1'",
+                        ('{"provider": "fake", "course_id": "c", "lesson_id": "L1", "order": [1, 1], "title": "Lesson",'
+                         ' "url": "https://example.test/1", "modules": []}',))
+        old.close()
+        state = CourseState(self.path)
+        self.assertEqual(state.lessons()[0][0], REF)
+        self.assertEqual(state.lessons()[0][0].entry_kind, "lesson")
+        state.close()
+
     def test_record_file_verifies_a_known_asset_in_place(self):
         state = CourseState(self.path)
         state.record_discovery([REF])

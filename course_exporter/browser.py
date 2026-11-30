@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, Mapping
 from urllib.parse import urlsplit
 
 from .media import redact
-from .model import BrowserError, PageNotReady
+from .model import BrowserError, PageNotReady, UnsupportedMedia
 
 LOST_TAB = "tab not found"
 POLL_SECONDS = 1.5
@@ -19,6 +20,14 @@ SETTLE_POLLS = 2
 """Polls in a row with the same text length before a page counts as rendered."""
 EXPAND_ROUNDS = 4
 PDF_MAGIC = b"%PDF-"
+FETCH_CEILING_BYTES = 12 << 20
+"""Largest body fetch() returns: its base64 has to fit the gateway's 25 MiB WebSocket payload with room to spare."""
+FETCH_MAX_HEADERS = 4
+FETCH_MAX_HEADER_VALUE = 64
+FORBIDDEN_HEADERS = frozenset({"cookie", "authorization", "proxy-authorization", "set-cookie"})
+"""Credentials stay in the owner's browser: fetch() never carries one on the bridge."""
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]+")
+_IDENTITY = {None, "", "identity"}
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -33,6 +42,39 @@ _EXPAND = r"""(async () => {
     }
     return document.querySelectorAll('[role="button"][aria-expanded="false"]').length;
 })()""" % (EXPAND_ROUNDS, int(POLL_SECONDS * 1000))
+_FETCH = r"""(async () => {
+    const url = new URL(%(url)s);
+    if (url.origin !== location.origin) return {refused: 'the tab left the origin'};
+    let response;
+    try {
+        response = await fetch(url, {headers: %(headers)s, redirect: 'manual', credentials: 'same-origin',
+                                     cache: 'no-store'});
+    } catch (error) {
+        return {failed: 'network error'};
+    }
+    if (response.type === 'opaqueredirect') return {refused: 'redirect'};
+    if (!response.ok) return {status: response.status};
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > %(ceiling)d) {
+            await reader.cancel();
+            return {refused: 'body over %(ceiling)d bytes'};
+        }
+        chunks.push(value);
+    }
+    const body = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) { body.set(chunk, at); at += chunk.length; }
+    let binary = '';
+    for (let i = 0; i < size; i += 0x8000) binary += String.fromCharCode(...body.subarray(i, i + 0x8000));
+    return {b64: btoa(binary), contentLength: response.headers.get('content-length'),
+            contentEncoding: response.headers.get('content-encoding')};
+})()"""
 
 
 class OpenClawBrowser:
@@ -74,6 +116,11 @@ class OpenClawBrowser:
             self._evaluate_in(target, _EXPAND)
             payload = self._invoke("POST", "/pdf", {"targetId": target})
         return _pdf_bytes(payload)
+
+    def fetch(self, url: str, headers: Mapping[str, str]) -> bytes:
+        _refuse_unsafe_request(url, headers)
+        script = _FETCH % {"url": json.dumps(url), "headers": json.dumps(dict(headers)), "ceiling": FETCH_CEILING_BYTES}
+        return _fetched_body(self.evaluate(url, script))
 
     def close(self) -> None:
         for target in self._tabs.values():
@@ -153,6 +200,64 @@ class OpenClawBrowser:
 def _origin(url: str) -> str:
     parts = urlsplit(url)
     return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _refuse_unsafe_request(url: str, headers: Mapping[str, str]) -> None:
+    """Checked before any argv exists: an https URL with no credentials, query or fragment, and a few short,
+    credential-free headers."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise ValueError("fetch takes an https URL only")
+    if "@" in parts.netloc or "?" in url or "#" in url:
+        raise ValueError("fetch refuses a URL with credentials, a query string or a fragment")
+    if len(headers) > FETCH_MAX_HEADERS:
+        raise ValueError(f"fetch sends at most {FETCH_MAX_HEADERS} headers")
+    for name, value in headers.items():
+        if not _HEADER_NAME.fullmatch(name) or name.lower() in FORBIDDEN_HEADERS:
+            raise ValueError(f"fetch refuses the header {name!r}")
+        if len(value) > FETCH_MAX_HEADER_VALUE or not value.isprintable():
+            raise ValueError(f"fetch refuses the value of header {name!r}")
+
+
+def _fetched_body(reply: Any) -> bytes:
+    """Decodes the page's reply and checks it is whole; the message never carries the body."""
+    if not isinstance(reply, dict):
+        raise BrowserError("fetch: the page returned no reply")
+    if "status" in reply:
+        _refuse_status(reply["status"])
+    if "refused" in reply:
+        raise UnsupportedMedia(f"fetch refused: {redact(str(reply['refused']), 100)}")
+    if "failed" in reply or not isinstance(reply.get("b64"), str):
+        raise BrowserError(f"fetch failed: {redact(str(reply.get('failed', 'no body')), 100)}")
+    body = _decoded(reply["b64"])
+    _check_length(len(body), reply.get("contentLength"), reply.get("contentEncoding"))
+    return body
+
+
+def _refuse_status(status: Any) -> None:
+    """A busy or failing server is worth a rerun; any other HTTP error is the site's answer for this file."""
+    code = status if isinstance(status, int) else 0
+    if code == 429 or code >= 500:
+        raise BrowserError(f"fetch failed: HTTP {code}")
+    raise UnsupportedMedia(f"fetch refused: HTTP {code}")
+
+
+def _decoded(b64: str) -> bytes:
+    if len(b64) > (FETCH_CEILING_BYTES + 2) // 3 * 4:
+        raise UnsupportedMedia(f"fetch refused: body over {FETCH_CEILING_BYTES} bytes")
+    try:
+        return base64.b64decode(b64, validate=True)
+    except ValueError:
+        raise BrowserError("fetch: the reply is not base64") from None
+
+
+def _check_length(received: int, content_length: Any, content_encoding: Any) -> None:
+    """Compares the body with Content-Length only when the bytes on the wire are the bytes received."""
+    if content_length is None or content_encoding not in _IDENTITY:
+        return
+    if str(content_length).isdigit() and int(content_length) == received:
+        return
+    raise UnsupportedMedia(f"fetch refused: received {received} bytes, Content-Length says {content_length}")
 
 
 def _payload(path: str, stdout: str) -> dict[str, Any]:

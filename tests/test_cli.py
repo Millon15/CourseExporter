@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from unittest import mock
 
 from course_exporter import archive, cli
 from course_exporter.model import Asset, LessonRef
-from course_exporter.state import CourseState
+from course_exporter.state import CourseState, VerifiedFile
 
 REF = LessonRef("getcourse", "c", "345", (5, 3), "Урок 2", "https://school.test/345")
 
@@ -51,6 +52,31 @@ class RecordTest(unittest.TestCase):
     def test_refuses_a_path_and_an_unknown_asset(self):
         self.assertEqual(self.record("--name", "../escape.docx"), cli.EXIT_USAGE)
         self.assertEqual(self.record("--name", "x.docx", "--asset", "file-9"), cli.EXIT_USAGE)
+
+class StatusTest(unittest.TestCase):
+    def test_counts_each_entry_kind_and_names_every_missing_asset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            state = CourseState(out / cli.STATE_FILE)
+            materials = LessonRef("craftemy", "c", "materials", (10000,), "Матеріали", "", entry_kind="materials")
+            state.record_discovery([REF, materials])
+            state.set_lesson("345", "published")
+            state.mark_asset("materials", Asset("material-36", "file", "Меренга", "material-36"), "unsupported",
+                             "fetch refused: redirect")
+            state.mark_verified("materials", Asset("material-37", "file", "FAQ", "material-37"),
+                                VerifiedFile(out / "materials" / "m.pdf", 9, "a" * 64))
+            state.close()
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed), mock.patch.dict(
+                    os.environ, {"COURSE_EXPORTER_CONFIG": str(out / "none.toml")}):
+                self.assertEqual(cli.main(["status", "--out", str(out)]), 0)
+        lines = printed.getvalue().splitlines()
+        self.assertEqual(json.loads(lines[1]), {"by_entry_kind": {
+            "lesson": {"discovered": 1, "entries": {"published": 1}, "assets": {}},
+            "materials": {"discovered": 1, "entries": {"discovered": 1},
+                          "assets": {"unsupported": 1, "verified": 1}}}})
+        self.assertEqual(lines[2:], ["unsupported\tmaterials\tmaterial-36\tМеренга\tfetch refused: redirect"])
+
 
 if __name__ == "__main__":
     unittest.main()
