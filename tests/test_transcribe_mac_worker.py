@@ -7,8 +7,9 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
-from course_exporter.transcribe import d2_pins, mac_worker
+from course_exporter.transcribe import d2, d2_pins, mac_worker
 from course_exporter.transcribe.mac_worker import Lease, RemoteError, Scratch, Worker
 
 AUDIO = b"OggS fake opus bytes"
@@ -393,6 +394,29 @@ class ScratchTest(unittest.TestCase):
             scratch.open()
             scratch.write(scratch.result, b"{}")
             self.assertEqual(scratch.result.stat().st_mode & 0o777, 0o600)
+
+
+class LazyD2Test(unittest.TestCase):
+    def test_device_caches_are_released_after_every_item_even_a_failed_one(self):
+        calls = []
+        outcomes = iter([{"doc": 1}, RuntimeError("boom")])
+
+        def transcribe(models, audio, language, job_id):
+            calls.append(("transcribe", models))
+            outcome = next(outcomes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with mock.patch.object(d2, "load_models", side_effect=lambda: calls.append(("load", None)) or "models"), \
+                mock.patch.object(d2, "transcribe", side_effect=transcribe), \
+                mock.patch.object(d2, "release_device_caches", side_effect=lambda: calls.append(("release", None))):
+            lazy = mac_worker.LazyD2()
+            self.assertEqual(lazy(Path("a.opus"), "uk", "job-1"), {"doc": 1})
+            with self.assertRaises(RuntimeError):
+                lazy(Path("b.opus"), "uk", "job-2")
+        self.assertEqual(calls, [("load", None), ("transcribe", "models"), ("release", None),
+                                 ("transcribe", "models"), ("release", None)])
 
 
 if __name__ == "__main__":

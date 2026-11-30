@@ -107,6 +107,18 @@ def transcribe(models: Models, audio: Path, language: str, job_id: str) -> dict[
     return doc
 
 
+def release_device_caches() -> None:
+    """Return cached Metal buffers between items; a long worker otherwise grew to 22 GB on a 36 GB Mac."""
+    import gc
+
+    import mlx.core as mx
+    import torch
+
+    gc.collect()
+    mx.clear_cache()
+    torch.mps.empty_cache()
+
+
 def words_from_tokens(tokens: Iterable[Word], duration: float) -> list[Word]:
     """Joins Parakeet's whitespace-delimited subword pieces, attached punctuation included."""
     words: list[Word] = []

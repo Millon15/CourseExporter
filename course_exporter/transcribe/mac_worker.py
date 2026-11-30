@@ -358,7 +358,10 @@ class LazyD2:
 
         if self._models is None:
             self._models = d2.load_models()
-        return d2.transcribe(self._models, audio, language, job_id)
+        try:
+            return d2.transcribe(self._models, audio, language, job_id)
+        finally:
+            d2.release_device_caches()
 
 
 def main(argv: list[str] | None = None) -> int:
