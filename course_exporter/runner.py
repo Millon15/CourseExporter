@@ -190,7 +190,7 @@ class Exporter:
                 raise media.Aborted(reason)
             source = self._resolve(ref, asset)
             path = self._download(source, asset, stem, options, abort)
-            verified = self._verify(path, asset, options, asset.expected_seconds or source.expected_seconds)
+            verified = self._verify(path, asset, options, source)
         except media.Aborted:
             _discard_partials(stem)
             raise
@@ -245,9 +245,13 @@ class Exporter:
             media.set_aside(path)
             raise
 
-    def _verify(self, path: Path, asset: Asset, options: ExportOptions, expected_seconds: float | None) -> VerifiedFile:
+    def _verify(self, path: Path, asset: Asset, options: ExportOptions, source: Media) -> VerifiedFile:
+        """Checks against the asset's stated length with its rounding step, else the length the player stated."""
+        expected, step = (asset.expected_seconds, asset.duration_step) if asset.expected_seconds else (
+            source.expected_seconds, 0.0)
+        rounding = {"duration_step": step} if step else {}
         try:
-            return self._check(path, asset.kind, decode=options.decode, expected_seconds=expected_seconds)
+            return self._check(path, asset.kind, decode=options.decode, expected_seconds=expected, **rounding)
         except media.VerificationError:
             media.set_aside(path)
             raise

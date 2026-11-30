@@ -261,6 +261,22 @@ class MediaTest(unittest.TestCase):
             with self.assertRaises(media.VerificationError, msg=f"{streams} {duration}"):
                 media.verify(path, "video", expected_seconds=776, run=probe(streams, duration))
 
+    def test_a_rounded_stated_length_allows_half_its_step(self):
+        path = self.dir / "v1.mp4"
+        path.write_bytes(b"x")
+
+        def verify(real, stated, step):
+            probe = {"streams": [{"codec_type": "video"}, {"codec_type": "audio"}], "format": {"duration": str(real)}}
+            return media.verify(path, "video", expected_seconds=stated, duration_step=step,
+                                run=Recorder(done(stdout=json.dumps(probe))))
+
+        for real, stated in ((89, 60), (270, 300), (151, 180), (1193, 1200)):
+            with self.subTest(real=real, stated=stated):
+                self.assertEqual(verify(real, stated, 60).duration, real)
+        for real, stated, step in ((89, 60, 0.0), (240, 300, 60), (124, 60, 60)):
+            with self.subTest(real=real, stated=stated, step=step), self.assertRaises(media.VerificationError):
+                verify(real, stated, step)
+
     def test_decode_errors_fail_verification(self):
         path = self.dir / "v1.mp4"
         path.write_bytes(b"x")

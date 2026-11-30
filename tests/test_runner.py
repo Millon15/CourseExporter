@@ -84,7 +84,8 @@ class ExporterTest(unittest.TestCase):
         path.write_bytes(b"video")
         return path
 
-    def check(self, path, kind, decode=False, expected_seconds=None):
+    def check(self, path, kind, decode=False, expected_seconds=None, duration_step=0.0):
+        self.checked = getattr(self, "checked", []) + [(expected_seconds, duration_step)]
         if any(path.name.startswith(bad) for bad in self.bad_files):
             raise media.VerificationError(f"{path.name}: no video stream")
         return VerifiedFile(path=path, bytes=path.stat().st_size, sha256="0" * 64, duration=12.0)
@@ -205,6 +206,11 @@ class ExporterTest(unittest.TestCase):
         summary = self.exporter(provider, publisher=FakePublisher(index_fails=True)).run(self.options())
         self.assertEqual(summary.lessons, {"published": 1})
         self.assertFalse(summary.complete)
+
+    def test_verification_gets_the_stated_length_with_its_rounding_step(self):
+        stated = Asset("v1", "video", "v1.mp4", "v1", expected_seconds=300, duration_step=60)
+        self.exporter(self.course(Lesson(ref(1), "available", "", (stated, video("v2"))))).run(self.options())
+        self.assertEqual(self.checked, [(300, 60), (None, 0.0)])
 
     def test_a_lesson_reserves_staging_for_its_pending_videos(self):
         long_video = Asset("v1", "video", "v1.mp4", "v1", expected_seconds=8228)

@@ -38,6 +38,8 @@ class Asset:
     """Video length the provider states; verification and the staging reservation use it."""
     expected_bytes: int | None = None
     """File size the provider learned up front; the staging reservation uses it instead of a flat allowance."""
+    duration_step: float = 0.0
+    """Seconds `expected_seconds` is rounded to (60 for a whole-minute length); verification allows half of it."""
 
 
 @dataclass(frozen=True)

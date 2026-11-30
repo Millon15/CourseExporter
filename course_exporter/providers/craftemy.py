@@ -18,6 +18,7 @@ _LESSON_PATH = re.compile(r"/courses/([a-zA-Z0-9_-]+)/lessons/([1-9][0-9]*)/?\Z"
 _MATERIAL_PATH = re.compile(r"/materials/([1-9][0-9]*)/?\Z")
 _MATERIAL_REF = re.compile(r"material-([1-9][0-9]*)\Z")
 _PLAYER_PATH = re.compile(r"/video/[1-9][0-9]*\Z")
+_START_FRAGMENT = re.compile(r"t=[0-9]+s\Z")
 _TELEGRAM = re.compile(r"https://t\.me/[A-Za-z][A-Za-z0-9_]*(?:/[0-9]+)?\Z")
 _DURATION = re.compile(r"([0-9]+)\s*(год|хв|сек)(?=\s|[.,·]|$)")
 _TIME_UNITS = {"год": 3600, "хв": 60, "сек": 1}
@@ -76,12 +77,18 @@ _COURSE = r"""(page, origin) => {
 _LESSON = r"""(page) => {
     const lesson = page.querySelector('[data-lesson]');
     const title = lesson?.querySelector('h1');
+    const player = lesson?.querySelector('iframe#lesson-player, #lesson-player iframe');
+    const src = player?.getAttribute('src') || player?.getAttribute('data-src') || '';
+    const hash = src.indexOf('#');
+    const offset = hash < 0 ? null : /^#t=([0-9]+)s$/.exec(src.slice(hash));
+    const start = offset ? Number(offset[1]) : null;
     const outside = [...page.querySelectorAll('main a[href^="https://t.me/"]')].flatMap(anchor => {
         const url = anchor.getAttribute('href');
         if (!/^https:\/\/t\.me\/[A-Za-z][A-Za-z0-9_]*(?:\/[0-9]+)?$/.test(url)) return [];
         return [{url, title: anchor.textContent.trim() || anchor.getAttribute('aria-label') || ''}];
     });
-    return {present: Boolean(title), duration: title?.nextElementSibling?.textContent || '', outside};
+    return {present: Boolean(title), duration: title?.nextElementSibling?.textContent || '',
+            start: Number.isSafeInteger(start) ? start : null, outside};
 }"""
 
 _PLAYER = r"""(page) => {
@@ -190,14 +197,18 @@ def _player_url(value: Any) -> str:
         except ValueError:
             parts = None
         if parts and parts.scheme == "https" and parts.netloc.lower() == "player.vimeo.com":
-            if _PLAYER_PATH.fullmatch(parts.path) and not parts.fragment:
-                return value
+            if _PLAYER_PATH.fullmatch(parts.path) and (not parts.fragment or _START_FRAGMENT.fullmatch(parts.fragment)):
+                return value.split("#", 1)[0]
     raise UnsupportedMedia("Craftemy lesson has no supported Vimeo player")
 
 
-def _duration(value: Any) -> float | None:
-    seconds = sum(int(amount) * _TIME_UNITS[unit] for amount, unit in _DURATION.findall(_text(value)))
-    return float(seconds) if seconds else None
+def _duration(value: Any) -> tuple[float | None, float]:
+    parts = _DURATION.findall(_text(value))
+    seconds = sum(int(amount) * _TIME_UNITS[unit] for amount, unit in parts)
+    if not seconds:
+        return None, 0.0
+    has_seconds = any(unit == "сек" for _, unit in parts)
+    return float(seconds), 0.0 if has_seconds else 60.0
 
 
 def _course_url(course_id: str) -> str:
@@ -223,10 +234,14 @@ def _discover_lessons(course_id: str, modules: Any) -> list[LessonRef]:
     return lessons
 
 
-def _lesson_html(page: dict[str, Any], material_titles: list[str]) -> str:
+def _lesson_html(page: dict[str, Any], material_titles: list[str], duration: float | None) -> str:
     body = []
-    if _duration(page.get("duration")) is not None:
+    if duration is not None:
         body.append(f"<p>{escape(_text(page.get('duration')))}</p>")
+    start = page.get("start")
+    if type(start) is int and start >= 0:
+        minutes, seconds = divmod(start, 60)
+        body.append(f"<p>Starts at {minutes}:{seconds:02d}</p>")
     body.append("<p>See the Materials entry in the course index.</p>")
     if material_titles:
         items = "".join(f"<li>{escape(title)}</li>" for title in material_titles)
@@ -366,8 +381,10 @@ class CraftemyProvider:
         page = _read(browser, ref.url, _LESSON)
         course = self._course_page(browser, _course_url(ref.course_id))
         key = f"vimeo-{ref.lesson_id}"
-        video = Asset(key, "video", ref.title, key, expected_seconds=_duration(page.get("duration")))
-        return Lesson(ref, "available", _lesson_html(page, _lesson_material_titles(course, ref)), (video,))
+        duration, step = _duration(page.get("duration"))
+        video = Asset(key, "video", ref.title, key, expected_seconds=duration, duration_step=step)
+        html = _lesson_html(page, _lesson_material_titles(course, ref), duration)
+        return Lesson(ref, "available", html, (video,))
 
     def resolve(self, browser: Browser, ref: LessonRef, asset: Asset) -> Media:
         if ref.entry_kind == "lesson" and asset.ref == f"vimeo-{ref.lesson_id}" and asset.kind == "video":

@@ -81,13 +81,16 @@ class CraftemyTests(unittest.TestCase):
         other_module = {"title": "Other module", "links": [{"url": "/materials/2", "title": "Other module material"}]}
         browser = FixtureBrowser([{
             "present": True, "duration": "Урок 1 з 2 · 1 год 2 хв", "player": PLAYER,
+            "start": 135,
             "materials": ["Entire course inventory"], "notes": "Private draft",
             "outside": [{"url": outside, "title": "Support"}, {"url": private_invite, "title": "Private invite"}],
         }, course_page(modules=[module, other_module], materials=[{"url": "/materials/3", "title": "Course material"}])])
 
         lesson = self.provider.extract(browser, self.lesson)
 
-        self.assertEqual(lesson.assets, (Asset("vimeo-101", "video", "Lesson", "vimeo-101", expected_seconds=3720),))
+        self.assertEqual(lesson.assets, (Asset("vimeo-101", "video", "Lesson", "vimeo-101", expected_seconds=3720,
+                                               duration_step=60.0),))
+        self.assertIn("Starts at 2:15", lesson.html)
         self.assertEqual(lesson.html.count("Sugar &amp; water"), 1)
         self.assertIn("Materials entry", lesson.html)
         self.assertIn(outside, lesson.html)
@@ -97,7 +100,14 @@ class CraftemyTests(unittest.TestCase):
         self.assertNotIn("Other module material", lesson.html)
         self.assertNotIn("Course material", lesson.html)
         self.assertNotIn("Entire course inventory", lesson.html)
-        self.assertNotIn("#lesson-player", browser.calls[0][1])
+        self.assertNotIn(PLAYER, browser.calls[0][1])
+
+    def test_lesson_only_marks_rounded_durations_when_exact_seconds_are_absent(self):
+        for display, expected in (("Урок 1 з 1 · 2 хв 5 сек", (125, 0.0)), ("Урок 1 з 1", (None, 0.0))):
+            with self.subTest(display=display):
+                browser = FixtureBrowser([{"present": True, "duration": display}, course_page()])
+                asset = self.provider.extract(browser, self.lesson).assets[0]
+                self.assertEqual((asset.expected_seconds, asset.duration_step), expected)
 
     def test_lesson_with_no_module_materials_keeps_the_pointer_without_repeating_course_materials(self):
         course = course_page(modules=[{"title": "Module", "links": [{"url": LESSON_URL}]}],
@@ -192,12 +202,20 @@ class CraftemyTests(unittest.TestCase):
             self.assertNotIn(PLAYER, script)
             self.assertNotIn(changed, script)
 
+    def test_video_resolution_strips_a_start_offset_without_altering_the_query(self):
+        browser = FixtureBrowser([{"present": True, "player": PLAYER + "#t=135s"}])
+        media = self.provider.resolve(browser, self.lesson, self.video)
+        self.assertEqual(media.url, PLAYER)
+
     def test_video_resolution_refuses_untrusted_sources(self):
         for source in (
             "https://other.example/video/12345",
             "https://player.vimeo.com@other.example/video/12345",
             "http://player.vimeo.com/video/12345",
             "https://player.vimeo.com/video/not-a-number",
+            PLAYER + "#chapter",
+            PLAYER + "#t=-1s",
+            PLAYER + "#t=2s#extra",
         ):
             with self.subTest(source=source):
                 browser = FixtureBrowser([{"present": True, "player": source}])

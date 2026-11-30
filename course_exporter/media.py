@@ -398,12 +398,12 @@ def _file_suffix(asset: Asset, media: Media) -> str:
 
 
 def verify(path: Path, kind: str, tools: Tools = Tools(), decode: bool = False, expected_seconds: float | None = None,
-           run: Runner = subprocess.run) -> VerifiedFile:
+           run: Runner = subprocess.run, duration_step: float = 0.0) -> VerifiedFile:
     """Proves a file is whole: nonempty and hashed; a video also needs video and audio streams, a positive duration
-    that matches the provider's when it gave one, and with `decode` a clean full decode."""
+    that matches the provider's when it gave one (within its rounding step), and with `decode` a clean full decode."""
     if not path.is_file() or path.stat().st_size == 0:
         raise VerificationError(f"{path.name}: missing or empty")
-    duration = _probe_video(path, tools, run, expected_seconds) if kind == "video" else 0.0
+    duration = _probe_video(path, tools, run, expected_seconds, duration_step) if kind == "video" else 0.0
     if kind == "video" and decode:
         _decode_video(path, tools, run)
     sha256, md5 = _digests(path)
@@ -417,7 +417,8 @@ def set_aside(path: Path) -> Path:
     return rejected
 
 
-def _probe_video(path: Path, tools: Tools, run: Runner, expected_seconds: float | None) -> float:
+def _probe_video(path: Path, tools: Tools, run: Runner, expected_seconds: float | None,
+                 duration_step: float = 0.0) -> float:
     result = run([tools.ffprobe, "-v", "error", *LOCAL_ONLY, "-print_format", "json", "-show_streams", "-show_format",
                   str(path)], capture_output=True, text=True, timeout=300)
     if result.returncode != 0:
@@ -430,10 +431,14 @@ def _probe_video(path: Path, tools: Tools, run: Runner, expected_seconds: float 
     duration = float(probe.get("format", {}).get("duration") or 0.0)
     if duration <= 0:
         raise VerificationError(f"{path.name}: no duration")
-    if expected_seconds and abs(duration - expected_seconds) > max(DURATION_SLACK_SECONDS,
-                                                                   expected_seconds * DURATION_TOLERANCE):
+    if expected_seconds and abs(duration - expected_seconds) > duration_slack(expected_seconds, duration_step):
         raise VerificationError(f"{path.name}: {duration:.0f}s, provider says {expected_seconds:.0f}s")
     return duration
+
+
+def duration_slack(expected_seconds: float, duration_step: float = 0.0) -> float:
+    """How far a probed length may sit from the stated one: a share of it, a floor, and half the stated rounding."""
+    return max(DURATION_SLACK_SECONDS, expected_seconds * DURATION_TOLERANCE, duration_step / 2 + DURATION_SLACK_SECONDS)
 
 
 def _decode_video(path: Path, tools: Tools, run: Runner) -> None:
