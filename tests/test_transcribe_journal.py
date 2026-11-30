@@ -85,6 +85,30 @@ class JournalTest(JournalFixture, unittest.TestCase):
         self.assertEqual(self.db.status()["counts"]["failed"], 1)
         self.assertNotEqual(self.ready().id, job.id)
 
+    def test_retry_sends_a_kept_result_to_publication_and_a_missing_one_to_preparation(self):
+        self.pilot()
+        published = self.ready()
+        self.db.accept(self.db.lease()["lease_id"], b"result", lambda *_: None)
+        self.db.next_publish()
+        self.db.mark(published.id, "publishing", "failed", "validation: cue 1 ends after the video")
+        unprepared = self.db.next_prepare()
+        self.db.mark(unprepared.id, "preparing", "failed", "preparation: Drive request timed out")
+        self.db.retry([published.id, unprepared.id])
+        states = {job.id: (job.state, job.reason, job.publish_attempts) for job in self.db.report()}
+        self.assertEqual(states[published.id], ("received", None, 0))
+        self.assertEqual(states[unprepared.id], ("queued", None, 0))
+        job, result = self.db.next_publish()
+        self.assertEqual((job.id, result, job.publish_attempts), (published.id, b"result", 1))
+
+    def test_retry_refuses_a_job_that_has_not_failed_and_changes_nothing(self):
+        ru, uk = self.pilot()
+        failed = self.db.next_prepare()
+        self.db.mark(failed.id, "preparing", "failed", "x")
+        other = uk if failed.id == ru else ru
+        with self.assertRaisesRegex(ValueError, "does not have state failed"):
+            self.db.retry([failed.id, other])
+        self.assertEqual(self.db.status()["counts"], {"failed": 1, "queued": 1})
+
     def test_maintenance_deferral_does_not_consume_a_lease(self):
         self.pilot()
         for _ in range(4):

@@ -68,6 +68,8 @@ def configure(parser: argparse.ArgumentParser) -> None:
     pilot.add_argument("job_ids", nargs=2)
     commands.add_parser("bulk", help="open bulk scope after both pilot revisions are verified")
     commands.add_parser("status", help="show scope, revision states and reasons")
+    retry = commands.add_parser("retry", help="send failed revision job IDs back to publication or preparation")
+    retry.add_argument("job_ids", nargs="+")
     commands.add_parser("prepare", help="drain VPS work from the on-demand service")
     parser.set_defaults(command=dispatch)
 
@@ -137,6 +139,10 @@ def dispatch(args: argparse.Namespace) -> int:
             return 0
         if action == "bulk":
             journal.open_bulk()
+            _print(journal.status())
+            return 0
+        if action == "retry":
+            journal.retry(args.job_ids)
             _print(journal.status())
             return 0
         settings = Settings.load(args.config)

@@ -10,6 +10,8 @@ Contract: UCH `src/importer/transcripts.ts` (`selectTranscript`, `readCandidate`
   otherwise it widens by at most 0.2 s, never past the next cue's start or the video's end. One still empty refuses
   the whole item. The manifest's provenance counts both repairs. v13 decision 8 refused every empty cue; this
   repair keeps the text (bench ru-dialogue 857.76 s: unknown "То" + S1 "есть, типа.").
+- A cue ending at most 100 ms past the video's end is clamped to it and counted as `clamped`; an audio track runs
+  that much longer than Drive's video duration (Kwiga uk lessons, 14-41 ms). Further past the end refuses.
 - Pure: no I/O and no Drive; the publisher names, uploads and selects.
 """
 
@@ -30,6 +32,7 @@ MAX_METADATA_BYTES = 128 << 10
 MAX_GENERATION = 2_147_483_647
 MAX_SPEAKER_CHARS = 128
 END_SLACK_MS = 10
+CLAMP_MS = 100
 WIDEN_MS = 200
 UNKNOWN_SPEAKER = "?"
 MD5 = re.compile(r"[0-9a-f]{32}")
@@ -115,9 +118,12 @@ def selection_pattern(video: Video) -> re.Pattern[str]:
 
 def _cues(doc: dict[str, Any], video: Video) -> tuple[list[Cue], dict[str, int]]:
     offset_ms = round(doc["source"]["offset_s"] * 1000)
-    limit_ms = int(video.duration_s * 1000) + END_SLACK_MS
+    video_ms = int(video.duration_s * 1000)
+    limit_ms = video_ms + END_SLACK_MS
     raw = [_cue(segment, offset_ms) for segment in doc["segments"]]
-    cues, repairs = _repaired(raw, limit_ms)
+    repaired, repairs = _repaired(raw, limit_ms)
+    cues = [_clamped(cue, video_ms, limit_ms) for cue in repaired]
+    repairs["clamped"] = sum(cue.end_ms != before.end_ms for cue, before in zip(cues, repaired))
     for index, cue in enumerate(cues):
         _require(cue.end_ms > cue.start_ms, f"cue {index} at {cue.start_ms} ms is empty after millisecond rounding")
         _require(cue.end_ms <= limit_ms, f"cue {index} ends at {cue.end_ms} ms, after the video ({limit_ms} ms)")
@@ -148,6 +154,10 @@ def _repaired(raw: list[Cue], limit_ms: int) -> tuple[list[Cue], dict[str, int]]
         repairs["widened"] += widened.end_ms != cue.end_ms
         repaired.append(widened)
     return repaired, repairs
+
+
+def _clamped(cue: Cue, video_ms: int, limit_ms: int) -> Cue:
+    return replace(cue, end_ms=video_ms) if limit_ms < cue.end_ms <= video_ms + CLAMP_MS else cue
 
 
 def _joins_next(cue: Cue, following: list[Cue]) -> bool:

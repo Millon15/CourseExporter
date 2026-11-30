@@ -256,6 +256,15 @@ class Journal:
             self._require_state(db, job_id, expected)
             db.execute("UPDATE jobs SET state=?,reason=? WHERE id=?", (state, reason, job_id))
 
+    def retry(self, job_ids: list[str]) -> None:
+        """Send failed jobs back with fresh attempt counts: a kept result to publication, none to preparation."""
+        with self._connect(write=True) as db:
+            for job_id in job_ids:
+                self._require_state(db, job_id, "failed")
+                db.execute("UPDATE jobs SET state=CASE WHEN result IS NULL THEN 'queued' ELSE 'received' END,"
+                           "reason=NULL,publish_attempts=0,expired_leases=0,interrupted_prepares=0 WHERE id=?",
+                           (job_id,))
+
     def lease(self) -> dict | None:
         with self._connect(write=True) as db:
             self._expire(db)

@@ -87,14 +87,26 @@ class RenderTest(unittest.TestCase):
     def test_the_manifest_counts_cue_repairs(self):
         doc = document(cue(1.0, 1.0, None, "То"), cue(1.0, 2.0, "S1", "есть"), cue(3.0, 3.0, "S1", "так"))
         manifest = json.loads(rendered(doc)["manifest"].data)
-        self.assertEqual(manifest["provenance"]["cue_repairs"], {"joined": 1, "widened": 1})
+        self.assertEqual(manifest["provenance"]["cue_repairs"], {"joined": 1, "widened": 1, "clamped": 0})
+
+    def test_a_cue_up_to_100_ms_past_the_video_end_is_clamped_and_counted(self):
+        files = rendered(document(cue(9.0, 10.041, "S1", "кінець")))
+        segments = json.loads(files["segments"].data)["segments"]
+        self.assertEqual((segments[0]["start"], segments[0]["end"]), (9.0, 10.0))
+        self.assertEqual(json.loads(files["manifest"].data)["provenance"]["cue_repairs"]["clamped"], 1)
+        self.assertIn("00:00:09.000 --> 00:00:10.000", files["vtt"].data.decode())
+
+    def test_a_cue_within_the_end_slack_is_kept_as_is(self):
+        segments = json.loads(rendered(document(cue(9.0, 10.01, "S1", "x")))["segments"].data)["segments"]
+        self.assertEqual(segments[0]["end"], 10.01)
 
     def test_refuses_what_uch_would_drop(self):
         long_speaker = document()
         long_speaker["segments"][0]["speaker"] = "S" * 129
         cases = {
             "empty at the video end": (document(cue(10.01, 10.01, "S1", "x")), 1),
-            "after the video": (document(cue(9.0, 10.02, "S1", "x")), 1),
+            "more than 100 ms after the video": (document(cue(9.0, 10.101, "S1", "x")), 1),
+            "starts after the clamped end": (document(cue(10.02, 10.05, "S1", "x")), 1),
             "NUL": (document(cue(0.0, 1.0, "S1", "a\0b")), 1),
             "blank": (document(cue(0.0, 1.0, "S1", " ")), 1),
             "long speaker": (long_speaker, 1),
