@@ -28,6 +28,7 @@ FORBIDDEN_HEADERS = frozenset({"cookie", "authorization", "proxy-authorization",
 """Credentials stay in the owner's browser: fetch() never carries one on the bridge."""
 _HEADER_NAME = re.compile(r"[A-Za-z0-9-]+")
 _IDENTITY = {None, "", "identity"}
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -118,9 +119,24 @@ class OpenClawBrowser:
         return _pdf_bytes(payload)
 
     def fetch(self, url: str, headers: Mapping[str, str]) -> bytes:
+        """Runs only in a tab this run already opened on the URL's origin through `evaluate`; it never opens one."""
         _refuse_unsafe_request(url, headers)
+        origin = _origin(url)
+        if origin not in self._tabs:
+            raise BrowserError("fetch: no tab of this run is open on that origin")
         script = _FETCH % {"url": json.dumps(url), "headers": json.dumps(dict(headers)), "ceiling": FETCH_CEILING_BYTES}
-        return _fetched_body(self.evaluate(url, script))
+        return _fetched_body(self._fetch_reply(origin, script))
+
+    def _fetch_reply(self, origin: str, script: str) -> Any:
+        """The bridge output of a fetch may hold body bytes, so a failure keeps none of it: a fixed message only."""
+        try:
+            return self._evaluate_in(self._tabs[origin], script)
+        except BrowserError as error:
+            lost = LOST_TAB in str(error)
+        if lost:
+            self._tabs.pop(origin, None)
+            raise BrowserError(f"fetch: {LOST_TAB}")
+        raise BrowserError("fetch: the bridge call failed")
 
     def close(self) -> None:
         for target in self._tabs.values():
@@ -193,8 +209,13 @@ class OpenClawBrowser:
         except subprocess.TimeoutExpired:
             raise BrowserError(f"{path}: openclaw timed out") from None
         if proc.returncode != 0:
-            raise BrowserError(f"{path}: openclaw exit {proc.returncode}: {redact(proc.stderr + proc.stdout, 300)}")
+            raise BrowserError(f"{path}: openclaw exit {proc.returncode}: {_bridge_text(proc.stderr + proc.stdout)}")
         return _payload(path, proc.stdout)
+
+
+def _bridge_text(text: str) -> str:
+    """Bridge output fit for an error message: no URL, and no base64 run, which may be a fetched body."""
+    return redact(_BASE64_RUN.sub("<data>", text), 300)
 
 
 def _origin(url: str) -> str:
@@ -268,7 +289,7 @@ def _payload(path: str, stdout: str) -> dict[str, Any]:
     payload = reply.get("payload") or {}
     result = payload.get("result") or {}
     if not reply.get("ok") or not result.get("ok", True):
-        raise BrowserError(f"{path}: browser call not ok: {redact(str(result.get('error') or reply.get('error')), 300)}")
+        raise BrowserError(f"{path}: browser call not ok: {_bridge_text(str(result.get('error') or reply.get('error')))}")
     return payload
 
 

@@ -117,8 +117,11 @@ class FetchTest(unittest.TestCase):
     BODY = b"%PDF-1.7 body %%EOF"
 
     def fetch(self, page_reply, url=URL, headers=None):
-        run = FakeOpenClaw(reply({"ok": True, "suggestedTargetId": "t1"}), reply({"ok": True, "result": page_reply}))
+        run = FakeOpenClaw(reply({"ok": True, "suggestedTargetId": "t1"}), reply({"ok": True, "result": 1}),
+                           page_reply if isinstance(page_reply, subprocess.CompletedProcess)
+                           else reply({"ok": True, "result": page_reply}))
         browser = OpenClawBrowser(node="mac", profile="chrome", openclaw="openclaw", run=run)
+        browser.evaluate("https://school.test/courses/c", "1")
         return browser.fetch(url, self.HEADERS if headers is None else headers), run
 
     def body_reply(self, body=BODY, length="auto", encoding=None):
@@ -128,11 +131,35 @@ class FetchTest(unittest.TestCase):
     def test_returns_the_decoded_body_fetched_in_the_origin_tab(self):
         body, run = self.fetch(self.body_reply())
         self.assertEqual(body, self.BODY)
-        self.assertEqual(run.params[0]["body"], {"url": self.URL})
-        script = run.params[1]["body"]["fn"]
+        self.assertEqual([p["path"] for p in run.params], ["/tabs/open", "/act", "/act"], "the tab is reused")
+        self.assertEqual(run.params[2]["body"]["targetId"], "t1")
+        script = run.params[2]["body"]["fn"]
         for part in ('"https://school.test/materials/36/content"', '{"X-Viewer": "1"}', "redirect: 'manual'",
                      "url.origin !== location.origin", str(FETCH_CEILING_BYTES)):
             self.assertIn(part, script)
+
+    def test_never_opens_a_tab_for_an_origin_the_run_has_not_opened(self):
+        run = FakeOpenClaw()
+        browser = OpenClawBrowser(node="mac", profile="chrome", openclaw="openclaw", run=run)
+        with self.assertRaisesRegex(BrowserError, "no tab of this run"):
+            browser.fetch(self.URL, self.HEADERS)
+        self.assertEqual(run.params, [])
+
+    def test_a_failed_bridge_call_never_carries_body_bytes_into_the_error(self):
+        canary = "JVBERi0xLjc="
+        nonzero_exit = subprocess.CompletedProcess([], 1, json.dumps({"ok": False, "partial": canary}), canary)
+        error_envelope = reply({"ok": False, "error": f"reply cut at {canary}"})
+        for name, failed in (("nonzero exit", nonzero_exit), ("error envelope", error_envelope)):
+            with self.subTest(name), self.assertRaisesRegex(BrowserError, "^fetch: the bridge call failed$") as caught:
+                self.fetch(failed)
+            self.assertNotIn(canary, str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertTrue(caught.exception.__suppress_context__ or caught.exception.__context__ is None)
+
+    def test_a_lost_tab_during_a_fetch_is_dropped_and_named(self):
+        lost = subprocess.CompletedProcess([], 1, "", "INVALID_REQUEST: Error: 404: tab not found: t1")
+        with self.assertRaisesRegex(BrowserError, "^fetch: tab not found$"):
+            self.fetch(lost)
 
     def test_refuses_an_unsafe_request_before_building_any_argv(self):
         cases = {
